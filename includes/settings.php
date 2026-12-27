@@ -374,8 +374,8 @@ class WHMCSPrice {
 				<strong><?php esc_html_e( 'Revoking a compromised token', 'whmcs-price' ); ?></strong>
 			</p>
 			<ul style="margin:0 0 8px 1.2em;list-style:disc;">
-				<li><?php esc_html_e( 'Click Generate (or paste a new secret), then Save Changes — the previous token stops working immediately.', 'whmcs-price' ); ?></li>
-				<li><?php esc_html_e( 'Or clear this field and save to disable the purge endpoint until you set a new token.', 'whmcs-price' ); ?></li>
+				<li><?php esc_html_e( 'Replace the token with a new secret of at least 16 characters, then Save Changes. The previous token stops working immediately.', 'whmcs-price' ); ?></li>
+				<li><?php esc_html_e( 'Or clear this field and save to disable the purge endpoint. You can then click Generate to create a new token.', 'whmcs-price' ); ?></li>
 			</ul>
 			<p style="margin:0;">
 				<?php
@@ -412,6 +412,7 @@ class WHMCSPrice {
 		$rest_limit     = isset( $this->options['rest_rate_limit'] ) ? (int) $this->options['rest_rate_limit'] : (int) $sec_defaults['rest_rate_limit'];
 		$rest_window    = isset( $this->options['rest_rate_window'] ) ? (int) $this->options['rest_rate_window'] : (int) $sec_defaults['rest_rate_window'];
 		$rest_miss_only = isset( $this->options['rest_rate_miss_only'] ) ? (string) $this->options['rest_rate_miss_only'] : (string) $sec_defaults['rest_rate_miss_only'];
+		$ip_header      = (string) ( $this->options['client_ip_header'] ?? $sec_defaults['client_ip_header'] );
 		?>
 		<input type="hidden" name="whmcs_price_option[_tab]" value="advanced" />
 		<table class="form-table" role="presentation">
@@ -464,6 +465,21 @@ class WHMCSPrice {
 		<h2 class="title" style="margin-top:24px;"><?php esc_html_e( 'Rate limiting', 'whmcs-price' ); ?></h2>
 		<p class="description"><?php esc_html_e( 'Protect the REST API and cache-purge endpoint from abuse. Set any limit to 0 to disable that rule. Limits apply per visitor IP address.', 'whmcs-price' ); ?></p>
 		<table class="form-table" role="presentation">
+			<tr>
+				<th scope="row"><label for="client_ip_header"><?php esc_html_e( 'Visitor IP address', 'whmcs-price' ); ?></label></th>
+				<td>
+					<?php if ( '' === $ip_header && ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) : ?>
+						<div class="notice notice-warning inline" style="margin:0 0 8px;"><p><?php esc_html_e( 'This site appears to be behind Cloudflare. Choose Cloudflare below, otherwise all visitors share the same limits.', 'whmcs-price' ); ?></p></div>
+					<?php endif; ?>
+					<select id="client_ip_header" name="whmcs_price_option[client_ip_header]">
+						<option value="" <?php selected( $ip_header, '' ); ?>><?php esc_html_e( 'Direct connection (no proxy)', 'whmcs-price' ); ?></option>
+						<option value="cf-connecting-ip" <?php selected( $ip_header, 'cf-connecting-ip' ); ?>><?php esc_html_e( 'Cloudflare (CF-Connecting-IP)', 'whmcs-price' ); ?></option>
+						<option value="x-real-ip" <?php selected( $ip_header, 'x-real-ip' ); ?>><?php esc_html_e( 'Reverse proxy (X-Real-IP)', 'whmcs-price' ); ?></option>
+						<option value="x-forwarded-for" <?php selected( $ip_header, 'x-forwarded-for' ); ?>><?php esc_html_e( 'Reverse proxy or load balancer (X-Forwarded-For)', 'whmcs-price' ); ?></option>
+					</select>
+					<p class="description"><?php esc_html_e( 'Only choose a proxy that all traffic to this site passes through. Otherwise anyone can fake the header and avoid the limits.', 'whmcs-price' ); ?></p>
+				</td>
+			</tr>
 			<tr>
 				<th scope="row"><label for="purge_success_interval"><?php esc_html_e( 'Purge success cooldown', 'whmcs-price' ); ?></label></th>
 				<td>
@@ -693,6 +709,9 @@ class WHMCSPrice {
 				86400,
 				(int) $sec_defaults['rest_rate_window']
 			);
+
+			$ip_header                     = isset( $input['client_ip_header'] ) ? (string) $input['client_ip_header'] : '';
+			$new_input['client_ip_header'] = array_key_exists( $ip_header, whmcs_price_client_ip_headers() ) ? $ip_header : '';
 
 			// Purge token: alphanumeric and common safe chars, min 16 / max 64 chars.
 			// Minimum length matters: a short token (e.g. 4 chars) is trivially

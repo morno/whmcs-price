@@ -65,6 +65,17 @@ $whmcs_format_domain_price = function( string $price ) use ( $whmcs_per_period, 
 	}
 	return wp_kses( whmcs_price_format_per( $price, 'annually', (int) $whmcs_reg_period, $whmcs_per_period ), whmcs_price_price_kses() );
 };
+
+// Structured data for the prices shown. Not available for the list of all TLDs.
+if ( ! empty( $whmcs_tld ) ) {
+	whmcs_price_queue_domain_schema(
+		$whmcs_tld,
+		$whmcs_show_all ? $whmcs_allowed_types : array( $whmcs_transaction_type ),
+		$whmcs_reg_period,
+		$whmcs_currency
+	);
+}
+
 $whmcs_wrapper_class = 'whmcs-domain-display whmcs-domain-display--' . esc_attr( $whmcs_display_style );
 
 ?>
@@ -91,7 +102,13 @@ $whmcs_wrapper_class = 'whmcs-domain-display whmcs-domain-display--' . esc_attr(
 		);
 		?>
 		<div class="whmcs-domain-all">
-			<?php echo wp_kses( $whmcs_all_prices, $whmcs_allowed_html ); ?>
+			<?php
+			if ( 'NA' === $whmcs_all_prices ) {
+				echo whmcs_price_unavailable_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the helper.
+			} else {
+				echo wp_kses( $whmcs_all_prices, $whmcs_allowed_html );
+			}
+			?>
 		</div>
 
 	<?php elseif ( $whmcs_show_all ) : ?>

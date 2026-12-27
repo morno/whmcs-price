@@ -22,6 +22,7 @@ function whmcs_price_uninstall_site() {
     delete_option( 'whmcs_price_option' );
     delete_option( 'whmcs_price_cache_version' );
     delete_option( 'whmcs_price_stale_stats' );
+    delete_option( 'whmcs_price_last_purge' );
     delete_option( 'whmcs_price_cache_registry' );
     delete_transient( 'whmcs_price_outage_notified' );
 

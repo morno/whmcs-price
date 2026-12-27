@@ -941,20 +941,18 @@ class WHMCS_Price_API {
 	}
 
 	/**
-	 * Retrieve the WHMCS base URL from plugin settings.
+	 * Retrieve the configured WHMCS base URL, checked without any DNS lookup.
 	 *
-	 * Validated against SSRF: rejects URLs with embedded credentials,
-	 * non-standard ports, private/loopback IPs (IPv4 + IPv6), cloud-metadata
-	 * endpoints, plain HTTP, and hostnames that resolve to private IPs.
+	 * Rejects URLs with embedded credentials, non-standard ports,
+	 * private/loopback IPs (IPv4 + IPv6), cloud-metadata endpoints and plain
+	 * HTTP. Enough to read cached prices. Before a request is sent, get_url()
+	 * must also approve what the hostname resolves to.
 	 *
-	 * Public so other plugin subsystems (Site Health, admin diagnostics)
-	 * can reuse the same validation instead of touching raw options.
-	 *
-	 * @since 2.2.0
-	 * @since 2.9.0 Made public.
-	 * @return string The validated WHMCS URL or an empty string if not configured/invalid.
+	 * @since  2.10.2 Extracted from get_url().
+	 * @access private
+	 * @return string The WHMCS URL or an empty string if not configured/invalid.
 	 */
-	public static function get_url(): string {
+	private static function get_configured_url(): string {
 		$options = get_option( 'whmcs_price_option' );
 		if ( empty( $options['whmcs_url'] ) ) {
 			return '';
@@ -1017,6 +1015,30 @@ class WHMCS_Price_API {
 		if ( 'https' !== $scheme ) {
 			return '';
 		}
+
+		return $url;
+	}
+
+	/**
+	 * Retrieve the WHMCS base URL for an outgoing request.
+	 *
+	 * Validated against SSRF: everything get_configured_url() rejects, plus
+	 * hostnames that resolve to private IPs or don't resolve at all. This does
+	 * a DNS lookup, so call it right before a request, not to read the cache.
+	 *
+	 * Public so other plugin subsystems (Site Health, admin diagnostics)
+	 * can reuse the same validation instead of touching raw options.
+	 *
+	 * @since 2.2.0
+	 * @since 2.9.0 Made public.
+	 * @return string The validated WHMCS URL or an empty string if not configured/invalid.
+	 */
+	public static function get_url(): string {
+		$url = self::get_configured_url();
+		if ( '' === $url ) {
+			return '';
+		}
+		$host = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
 
 		// SSRF: resolve hostname and reject if any DNS record points to a private/reserved IP.
 		// Fail closed: if the hostname cannot be resolved, the URL is rejected.
@@ -1253,11 +1275,23 @@ class WHMCS_Price_API {
 			$user_agent     = "WordPress ({$site_url}) whmcs-price/{$plugin_version}";
 		}
 
+		// Visitors wait for this request, WP-Cron and WP-CLI don't.
+		$background = self::$force_refresh || ( defined( 'WP_CLI' ) && WP_CLI );
+
+		/**
+		 * Filter how long, in seconds, to wait for an answer from WHMCS.
+		 *
+		 * @since 2.10.2
+		 * @param int  $timeout    Default 5 while a visitor waits, 15 in the background.
+		 * @param bool $background Whether this is a background refresh or WP-CLI.
+		 */
+		$timeout = max( 1, (int) apply_filters( 'whmcs_price_request_timeout', $background ? 15 : 5, $background ) );
+
 		$bypass_cdn = isset( $options['bypass_cdn_cache'] ) ? (bool) $options['bypass_cdn_cache'] : false;
 
 		$args = array(
 			'user-agent'          => $user_agent,
-			'timeout'             => 15,
+			'timeout'             => $timeout,
 			'redirection'         => 0,
 			'reject_unsafe_urls'  => true,
 			'sslverify'           => true,
@@ -1276,6 +1310,161 @@ class WHMCS_Price_API {
 		}
 
 		return $args;
+	}
+
+	/**
+	 * Fetch a WHMCS feed and return its cleaned content, or null on failure.
+	 *
+	 * The one place that sends price requests. Only usable content is returned,
+	 * so callers can cache it without overwriting a good price with an empty
+	 * answer or an error page. Failures start a short back-off, see in_backoff().
+	 *
+	 * The caller holds the fetch lock and must release it.
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $url         Full feed URL, built from get_configured_url().
+	 * @param  string $cache_key   Unversioned cache key the content is for.
+	 * @param  bool   $allow_empty Whether WHMCS may answer with an empty string
+	 *                             (products without a description do).
+	 * @return string|null
+	 */
+	private static function request_feed( string $url, string $cache_key, bool $allow_empty = false ): ?string {
+		// Full SSRF check, including what the hostname resolves to right now.
+		if ( '' === self::get_url() ) {
+			self::debug_log( 'WHMCS request blocked: hostname does not resolve to a public address', array( 'url' => $url ) );
+			self::start_backoff( '' );
+			whmcs_price_notify_outage( __( 'The WHMCS hostname could not be resolved to a public address.', 'whmcs-price' ) );
+			return null;
+		}
+
+		$response = wp_remote_get( $url, self::get_request_args() );
+
+		if ( is_wp_error( $response ) ) {
+			self::debug_log( 'WHMCS request error', array(
+				'error' => $response->get_error_message(),
+				'url'   => $url,
+			) );
+			self::start_backoff( '' );
+			whmcs_price_notify_outage( $response->get_error_message() );
+			return null;
+		}
+
+		$response_code = (int) wp_remote_retrieve_response_code( $response );
+		if ( 200 !== $response_code ) {
+			self::debug_log( 'WHMCS request failed with HTTP error', array(
+				'response_code' => $response_code,
+				'url'           => $url,
+			) );
+			self::start_backoff( $cache_key );
+			/* translators: %d: HTTP response code */
+			whmcs_price_notify_outage( sprintf( __( 'HTTP %d', 'whmcs-price' ), $response_code ) );
+			return null;
+		}
+
+		$body = (string) wp_remote_retrieve_body( $response );
+
+		// Maintenance pages and CDN challenges can arrive with status 200.
+		if ( self::is_html_page( $body ) ) {
+			self::debug_log( 'WHMCS returned a web page instead of a feed', array( 'url' => $url ) );
+			self::start_backoff( $cache_key );
+			whmcs_price_notify_outage( __( 'WHMCS returned a web page instead of pricing data.', 'whmcs-price' ) );
+			return null;
+		}
+
+		$data = self::unwrap_response_body( $body );
+		if ( 'NA' === $data || ( '' === $data && ! $allow_empty ) ) {
+			// No outage e-mail: WHMCS answers, it just has nothing for this item.
+			self::debug_log( 'WHMCS returned an empty feed', array( 'url' => $url ) );
+			self::start_backoff( $cache_key );
+			return null;
+		}
+
+		self::clear_backoff();
+		whmcs_price_clear_outage();
+		return $data;
+	}
+
+	/**
+	 * Whether a response is a complete web page rather than feed content.
+	 *
+	 * Feeds are document.write() calls or HTML fragments, never full pages.
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $body Raw response body.
+	 * @return bool
+	 */
+	private static function is_html_page( string $body ): bool {
+		return ! str_starts_with( ltrim( $body ), 'document.write(' )
+			&& 1 === preg_match( '/<(?:!doctype\s+html|html|head|body)[\s>]/i', $body );
+	}
+
+	/**
+	 * Transient key for a back-off marker.
+	 *
+	 * Contains the cache version, so clearing the cache also ends the back-off.
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $cache_key Unversioned cache key, or '' for all of WHMCS.
+	 * @return string
+	 */
+	private static function backoff_key( string $cache_key ): string {
+		return 'whmcs_price_backoff_v' . self::get_cache_version() . ( '' === $cache_key ? '' : '_' . md5( $cache_key ) );
+	}
+
+	/**
+	 * Remember a failed fetch for a short while.
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $cache_key Entry that failed, or '' when WHMCS can't be
+	 *                           reached at all, which pauses every fetch.
+	 * @return void
+	 */
+	private static function start_backoff( string $cache_key ): void {
+		/**
+		 * Filter how long, in seconds, to wait after a failed WHMCS request
+		 * before a visitor may trigger a new one. 0 disables the pause.
+		 *
+		 * @since 2.10.2
+		 * @param int $seconds Default 60.
+		 */
+		$seconds = (int) apply_filters( 'whmcs_price_failure_backoff', MINUTE_IN_SECONDS );
+		if ( $seconds > 0 ) {
+			set_transient( self::backoff_key( $cache_key ), 1, $seconds );
+		}
+	}
+
+	/**
+	 * Whether fetching this entry is paused after a recent failure.
+	 *
+	 * Background refreshes always try, so prices recover without a visitor.
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $cache_key Unversioned cache key.
+	 * @return bool
+	 */
+	private static function in_backoff( string $cache_key ): bool {
+		if ( self::$force_refresh ) {
+			return false;
+		}
+		return false !== get_transient( self::backoff_key( '' ) ) || false !== get_transient( self::backoff_key( $cache_key ) );
+	}
+
+	/**
+	 * End the WHMCS-wide back-off after a successful answer.
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @return void
+	 */
+	private static function clear_backoff(): void {
+		if ( false !== get_transient( self::backoff_key( '' ) ) ) {
+			delete_transient( self::backoff_key( '' ) );
+		}
 	}
 
 	/**
@@ -1299,7 +1488,12 @@ class WHMCS_Price_API {
 		// Handle WHMCS JS-wrapped responses: document.write('...content...'); 
 		// Uses a non-greedy match and the /s flag to handle multi-line content.
 		if ( preg_match( "/^document\.write\('(.*?)'\);$/s", $body, $matches ) ) {
-			$body = $matches[1];
+			// The content is a JavaScript string, so WHMCS escapes quotes in it.
+			$body = (string) preg_replace_callback(
+				'/\\\\(.)/s',
+				static fn( array $m ): string => array( 'n' => "\n", 'r' => '', 't' => "\t" )[ $m[1] ] ?? $m[1],
+				$matches[1]
+			);
 		}
 
 		return trim( wp_kses_no_null( $body ) );
@@ -1322,7 +1516,7 @@ class WHMCS_Price_API {
 	 */
 	public static function get_product_data( $pid, $billing_cycle, $attribute, $currency = null ) {
 		$currency  = self::currency( $currency );
-		$whmcs_url = self::get_url();
+		$whmcs_url = self::get_configured_url();
 
 		if ( empty( $whmcs_url ) ) {
 			self::debug_log( 'Product data request failed: WHMCS URL not configured', array(
@@ -1381,13 +1575,19 @@ class WHMCS_Price_API {
 			return self::filter_product_data( $stale, $pid, $billing_cycle, $attribute );
 		}
 
+		// A fetch just failed: don't make this visitor wait for another attempt.
+		if ( self::in_backoff( $cache_key ) ) {
+			return 'NA';
+		}
+
 		// Acquire a lock to prevent multiple simultaneous requests to WHMCS.
 		$lock_key = 'lock_' . $cache_key;
 		if ( ! self::acquire_lock( $lock_key ) ) {
 			self::debug_log( 'Product data request waiting: lock already acquired', array(
 				'lock_key' => $lock_key,
 			) );
-			return self::wait_for_cache( $cache_key, $lock_key );
+			$waited = self::wait_for_cache( $cache_key, $lock_key );
+			return 'NA' === $waited ? 'NA' : self::filter_product_data( $waited, $pid, $billing_cycle, $attribute );
 		}
 
 		// Use add_query_arg() to properly URL-encode all parameters and prevent query injection.
@@ -1410,31 +1610,11 @@ class WHMCS_Price_API {
 			'attribute'     => $attribute,
 		) );
 
-		$response = wp_remote_get( $url, self::get_request_args() );
-
-		if ( is_wp_error( $response ) ) {
-			self::debug_log( 'Product data request error', array(
-				'error' => $response->get_error_message(),
-				'url'   => $url,
-			) );
+		$data = self::request_feed( $url, $cache_key, 'description' === $attribute );
+		if ( null === $data ) {
 			self::release_lock( $lock_key ); // Release lock on failure.
-			whmcs_price_notify_outage( $response->get_error_message() );
 			return 'NA';
 		}
-
-		$response_code = wp_remote_retrieve_response_code( $response );
-		if ( 200 !== $response_code ) {
-			self::debug_log( 'Product data request failed with HTTP error', array(
-				'response_code' => $response_code,
-				'url'           => $url,
-			) );
-			self::release_lock( $lock_key ); // Release lock on HTTP error.
-			/* translators: %d: HTTP response code */
-			whmcs_price_notify_outage( sprintf( __( 'HTTP %d', 'whmcs-price' ), $response_code ) );
-			return 'NA';
-		}
-
-		$data = self::unwrap_response_body( wp_remote_retrieve_body( $response ) );
 
 		self::debug_log( 'Product data fetched successfully', array(
 			'cache_key' => $cache_key,
@@ -1443,7 +1623,6 @@ class WHMCS_Price_API {
 
 		self::set_cache( $cache_key, $data, self::get_cache_expiry(), 'product', array( $pid, $billing_cycle, $attribute, $currency ) );
 		self::release_lock( $lock_key ); // Release lock after successful cache write.
-		whmcs_price_clear_outage();
 
 		self::$request_cache[ $cache_key ] = $data;
 		return self::filter_product_data( $data, $pid, $billing_cycle, $attribute );
@@ -1479,7 +1658,42 @@ class WHMCS_Price_API {
 		 * @param string $billing_cycle The billing cycle (e.g. 'monthly', 'annually').
 		 * @param string $attribute     The requested attribute ('name', 'description', 'price').
 		 */
-		return (string) apply_filters( 'whmcs_price_product_data', $data, (int) $pid, $billing_cycle, $attribute );
+		$filtered = (string) apply_filters( 'whmcs_price_product_data', $data, (int) $pid, $billing_cycle, $attribute );
+
+		// A filter that replaces these answers wins, so they are only checked untouched.
+		if ( $filtered === $data
+			&& ( 0 === strcasecmp( trim( $data ), 'Product ID Not Found' )
+				|| ( 'price' === $attribute && self::is_not_offered( $data ) ) )
+		) {
+			return 'NA';
+		}
+		return $filtered;
+	}
+
+	/**
+	 * Whether a price is WHMCS's marker for "not offered" (-1).
+	 *
+	 * WHMCS formats the marker like any price: "-1Kr", "$-1.00 USD".
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $price Price string from WHMCS.
+	 * @return bool
+	 */
+	private static function is_not_offered( string $price ): bool {
+		return 1 === preg_match( '/^[^\d-]{0,8}-1(?:[.,]0{1,2})?(?![\d.,]*\d)/', trim( $price ) );
+	}
+
+	/**
+	 * Whether a price is zero, e.g. "0Kr" or "$0.00 USD".
+	 *
+	 * @since  2.10.2
+	 * @access private
+	 * @param  string $price Price string from WHMCS.
+	 * @return bool
+	 */
+	private static function is_zero_price( string $price ): bool {
+		return 1 === preg_match( '/^[^\d-]*0+(?:[.,]0+)?[^\d]*$/', trim( $price ) );
 	}
 
 	/**
@@ -1497,7 +1711,7 @@ class WHMCS_Price_API {
 	 */
 	public static function get_domain_price( $tld, $type, $reg_period, $currency = null ) {
 		$currency  = self::currency( $currency );
-		$whmcs_url = self::get_url();
+		$whmcs_url = self::get_configured_url();
 
 		if ( empty( $whmcs_url ) ) {
 			self::debug_log( 'Domain price request failed: WHMCS URL not configured', array(
@@ -1561,13 +1775,19 @@ class WHMCS_Price_API {
 			return self::filter_domain_price( $stale, $tld, $type, $reg_period_int );
 		}
 
+		// A fetch just failed: don't make this visitor wait for another attempt.
+		if ( self::in_backoff( $cache_key ) ) {
+			return 'NA';
+		}
+
 		// Acquire a lock to prevent multiple simultaneous requests to WHMCS.
 		$lock_key = 'lock_' . $cache_key;
 		if ( ! self::acquire_lock( $lock_key ) ) {
 			self::debug_log( 'Domain price request waiting: lock already acquired', array(
 				'lock_key' => $lock_key,
 			) );
-			return self::wait_for_cache( $cache_key, $lock_key );
+			$waited = self::wait_for_cache( $cache_key, $lock_key );
+			return 'NA' === $waited ? 'NA' : self::filter_domain_price( $waited, $tld, $type, $reg_period_int );
 		}
 
 		// Use add_query_arg() to properly URL-encode all parameters and prevent query injection.
@@ -1591,31 +1811,11 @@ class WHMCS_Price_API {
 			'reg_period' => $reg_period,
 		) );
 
-		$response = wp_remote_get( $url, self::get_request_args() );
-
-		if ( is_wp_error( $response ) ) {
-			self::debug_log( 'Domain price request error', array(
-				'error' => $response->get_error_message(),
-				'url'   => $url,
-			) );
+		$data = self::request_feed( $url, $cache_key );
+		if ( null === $data ) {
 			self::release_lock( $lock_key ); // Release lock on failure.
-			whmcs_price_notify_outage( $response->get_error_message() );
 			return 'NA';
 		}
-
-		$response_code = wp_remote_retrieve_response_code( $response );
-		if ( 200 !== $response_code ) {
-			self::debug_log( 'Domain price request failed with HTTP error', array(
-				'response_code' => $response_code,
-				'url'           => $url,
-			) );
-			self::release_lock( $lock_key ); // Release lock on HTTP error.
-			/* translators: %d: HTTP response code */
-			whmcs_price_notify_outage( sprintf( __( 'HTTP %d', 'whmcs-price' ), $response_code ) );
-			return 'NA';
-		}
-
-		$data = self::unwrap_response_body( wp_remote_retrieve_body( $response ) );
 
 		self::debug_log( 'Domain price fetched successfully', array(
 			'cache_key' => $cache_key,
@@ -1624,7 +1824,6 @@ class WHMCS_Price_API {
 
 		self::set_cache( $cache_key, $data, self::get_cache_expiry(), 'domain', array( $tld, $type, $reg_period, $currency ) );
 		self::release_lock( $lock_key ); // Release lock after successful cache write.
-		whmcs_price_clear_outage();
 
 		self::$request_cache[ $cache_key ] = $data;
 		return self::filter_domain_price( $data, $tld, $type, $reg_period_int );
@@ -1657,7 +1856,16 @@ class WHMCS_Price_API {
 		 * @param string $type       Transaction type: 'register', 'renew', or 'transfer'.
 		 * @param int    $reg_period Registration period in years.
 		 */
-		return (string) apply_filters( 'whmcs_price_domain_price', $data, $tld, $type, $reg_period );
+		$filtered = (string) apply_filters( 'whmcs_price_domain_price', $data, $tld, $type, $reg_period );
+
+		// WHMCS answers 0 for a TLD or renewal period it doesn't have. A transfer can
+		// really be free, so 0 is kept there. A filter that replaces the answer wins.
+		if ( $filtered === $data
+			&& ( self::is_not_offered( $data ) || ( 'transfer' !== $type && self::is_zero_price( $data ) ) )
+		) {
+			return 'NA';
+		}
+		return $filtered;
 	}
 
 	/**
@@ -1674,7 +1882,7 @@ class WHMCS_Price_API {
 	 */
 	public static function get_all_domain_prices( $currency = null ) {
 		$currency  = self::currency( $currency );
-		$whmcs_url = self::get_url();
+		$whmcs_url = self::get_configured_url();
 
 		if ( empty( $whmcs_url ) ) {
 			self::debug_log( 'All domain prices request failed: WHMCS URL not configured' );
@@ -1706,6 +1914,11 @@ class WHMCS_Price_API {
 			return $stale;
 		}
 
+		// A fetch just failed: don't make this visitor wait for another attempt.
+		if ( self::in_backoff( $cache_key ) ) {
+			return 'NA';
+		}
+
 		// Acquire a lock to prevent multiple simultaneous requests to WHMCS.
 		$lock_key = 'lock_' . $cache_key;
 		if ( ! self::acquire_lock( $lock_key ) ) {
@@ -1724,31 +1937,11 @@ class WHMCS_Price_API {
 			'url' => $url,
 		) );
 
-		$response = wp_remote_get( $url, self::get_request_args() );
-
-		if ( is_wp_error( $response ) ) {
-			self::debug_log( 'All domain prices request error', array(
-				'error' => $response->get_error_message(),
-				'url'   => $url,
-			) );
+		$data = self::request_feed( $url, $cache_key );
+		if ( null === $data ) {
 			self::release_lock( $lock_key ); // Release lock on failure.
-			whmcs_price_notify_outage( $response->get_error_message() );
 			return 'NA';
 		}
-
-		$response_code = wp_remote_retrieve_response_code( $response );
-		if ( 200 !== $response_code ) {
-			self::debug_log( 'All domain prices request failed with HTTP error', array(
-				'response_code' => $response_code,
-				'url'           => $url,
-			) );
-			self::release_lock( $lock_key ); // Release lock on HTTP error.
-			/* translators: %d: HTTP response code */
-			whmcs_price_notify_outage( sprintf( __( 'HTTP %d', 'whmcs-price' ), $response_code ) );
-			return 'NA';
-		}
-
-		$data = self::unwrap_response_body( wp_remote_retrieve_body( $response ) );
 
 		self::debug_log( 'All domain prices fetched successfully', array(
 			'cache_key'       => $cache_key,
@@ -1759,36 +1952,24 @@ class WHMCS_Price_API {
 		self::set_cache( $cache_key, $data, self::get_cache_expiry(), 'domain_all', array( $currency ) );
 		self::$request_cache[ $cache_key ] = $data;
 		self::release_lock( $lock_key ); // Release lock after successful cache write.
-		whmcs_price_clear_outage();
 
 		return $data;
 	}
 
 	/**
-	 * Divide a price string by a given divisor, preserving the currency symbol.
+	 * Find the first number in a price string and work out its separators.
 	 *
-	 * Handles common WHMCS price formats:
-	 *   "$9.99"  "€12.50"  "99.00 kr"  "9,99 kr"  "kr 99.00"
-	 *
-	 * Returns an empty string if the price string contains no parseable number,
-	 * or if the value is "NA" / "N/A".
-	 *
-	 * @since  2.6.0
-	 * @param  string $price_str  The raw price string returned by WHMCS.
-	 * @param  float  $divisor    Number to divide by (e.g. 12 for monthly from annual).
-	 * @return string             Divided price string with same currency formatting.
+	 * @since  2.10.2
+	 * @param  string $price_str Price string, e.g. "1 499,50 kr".
+	 * @return array{0: string, 1: string, 2: string}|null Number as written, number
+	 *                           with "." as decimal separator, original decimal
+	 *                           separator. Null when there is no number.
 	 */
-	public static function divide_price( string $price_str, float $divisor ): string {
-		$trimmed = trim( $price_str );
-
-		if ( $divisor <= 1 || empty( $trimmed ) || in_array( strtoupper( $trimmed ), array( 'NA', 'N/A', '-' ), true ) ) {
-			return $price_str;
-		}
-
+	private static function parse_price_number( string $price_str ): ?array {
 		// Match the first number, including optional thousands/decimal separators.
 		// Handles: 959, 9.99, 9,99, 1 499, 1.499, 1,499, 1,499.50, 1.499,50
-		if ( ! preg_match( '/(\d[\d\s.,]*)/', $trimmed, $matches ) ) {
-			return $price_str;
+		if ( ! preg_match( '/(\d[\d\s.,]*)/', $price_str, $matches ) ) {
+			return null;
 		}
 
 		$raw        = trim( $matches[1] );
@@ -1823,6 +2004,60 @@ class WHMCS_Price_API {
 			$float_str = preg_replace( '/[.,]/', '', $normalized );
 			$dec_sep   = '.';
 		}
+
+		return array( $raw, $float_str, $dec_sep );
+	}
+
+	/**
+	 * The amount in a price string as a plain decimal number, e.g. "1499.50".
+	 *
+	 * Uses the same separator rules as divide_price(). Returns an empty string
+	 * when there is no positive amount ("NA", "-1.00", "0.00", "Free").
+	 *
+	 * @since  2.10.2
+	 * @param  string $price_str Price string from WHMCS.
+	 * @return string
+	 */
+	public static function price_amount( string $price_str ): string {
+		$price_str = html_entity_decode( wp_strip_all_tags( $price_str ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		// Non-breaking and thin spaces are used as thousands separators.
+		$price_str = trim( str_replace( array( "\u{00A0}", "\u{202F}", "\u{2009}" ), ' ', $price_str ) );
+		$parsed    = self::parse_price_number( $price_str );
+
+		if ( null === $parsed || preg_match( '/^[^\d]*-\s*[^\d\s]{0,3}\d/u', $price_str ) ) {
+			return '';
+		}
+
+		$amount = (float) $parsed[1];
+		return $amount > 0 ? number_format( $amount, 2, '.', '' ) : '';
+	}
+
+	/**
+	 * Divide a price string by a given divisor, preserving the currency symbol.
+	 *
+	 * Handles common WHMCS price formats:
+	 *   "$9.99"  "€12.50"  "99.00 kr"  "9,99 kr"  "kr 99.00"
+	 *
+	 * Returns an empty string if the price string contains no parseable number,
+	 * or if the value is "NA" / "N/A".
+	 *
+	 * @since  2.6.0
+	 * @param  string $price_str  The raw price string returned by WHMCS.
+	 * @param  float  $divisor    Number to divide by (e.g. 12 for monthly from annual).
+	 * @return string             Divided price string with same currency formatting.
+	 */
+	public static function divide_price( string $price_str, float $divisor ): string {
+		$trimmed = trim( $price_str );
+
+		if ( $divisor <= 1 || empty( $trimmed ) || in_array( strtoupper( $trimmed ), array( 'NA', 'N/A', '-' ), true ) ) {
+			return $price_str;
+		}
+
+		$parsed = self::parse_price_number( $trimmed );
+		if ( null === $parsed ) {
+			return $price_str;
+		}
+		list( $raw, $float_str, $dec_sep ) = $parsed;
 
 		$divided = (float) $float_str / $divisor;
 
@@ -1861,7 +2096,7 @@ class WHMCS_Price_API {
 			return '';
 		}
 
-		$whmcs_url = self::get_url();
+		$whmcs_url = self::get_configured_url();
 		if ( empty( $whmcs_url ) ) {
 			return '';
 		}
@@ -1884,6 +2119,11 @@ class WHMCS_Price_API {
 		}
 
 		if ( false === $cached ) {
+			// A fetch just failed: don't make this visitor wait for another attempt.
+			if ( self::in_backoff( $cache_key ) ) {
+				return '';
+			}
+
 			$lock_key = 'lock_' . $cache_key;
 			if ( ! self::acquire_lock( $lock_key ) ) {
 				self::debug_log( 'Product pricing feed request waiting: lock already acquired', array(
@@ -1905,29 +2145,11 @@ class WHMCS_Price_API {
 				'pid' => $pid,
 			) );
 
-			$response = wp_remote_get( $url, self::get_request_args() );
-
-			if ( is_wp_error( $response ) ) {
-				self::debug_log( 'Product pricing feed request error', array(
-					'error' => $response->get_error_message(),
-				) );
-				self::release_lock( $lock_key );
-				whmcs_price_notify_outage( $response->get_error_message() );
+			$cached = self::request_feed( $url, $cache_key );
+			if ( null === $cached ) {
+				self::release_lock( $lock_key ); // Release lock on failure.
 				return '';
 			}
-
-			$response_code = wp_remote_retrieve_response_code( $response );
-			if ( 200 !== $response_code ) {
-				self::debug_log( 'Product pricing feed HTTP error', array(
-					'response_code' => $response_code,
-				) );
-				self::release_lock( $lock_key );
-				/* translators: %d: HTTP response code */
-				whmcs_price_notify_outage( sprintf( __( 'HTTP %d', 'whmcs-price' ), $response_code ) );
-				return '';
-			}
-
-			$cached = self::unwrap_response_body( wp_remote_retrieve_body( $response ) );
 
 			self::debug_log( 'Product pricing feed fetched successfully', array(
 				'cache_key' => $cache_key,
@@ -1936,7 +2158,6 @@ class WHMCS_Price_API {
 
 			self::set_cache( $cache_key, $cached, self::get_cache_expiry(), 'pricefeed', array( $pid, $currency ) );
 			self::release_lock( $lock_key );
-			whmcs_price_clear_outage();
 		} else {
 			self::debug_log( 'Product pricing feed served from cache', array(
 				'cache_key' => $cache_key,
@@ -1973,6 +2194,11 @@ class WHMCS_Price_API {
 			$matches
 		) ) {
 			return self::parse_setup_fee_from_text( wp_strip_all_tags( $matches[1] ) );
+		}
+
+		// The product has billing cycles, but not this one.
+		if ( false !== stripos( $html, '<option' ) ) {
+			return '';
 		}
 
 		// Fallback for onetime products: no <select>, just raw text content.
@@ -2074,7 +2300,7 @@ class WHMCS_Price_API {
 			return array();
 		}
 
-		$whmcs_url = self::get_url();
+		$whmcs_url = self::get_configured_url();
 		if ( empty( $whmcs_url ) ) {
 			return array();
 		}
@@ -2095,20 +2321,22 @@ class WHMCS_Price_API {
 		}
 
 		if ( false === $cached ) {
+			// A fetch just failed: don't make this visitor wait for another attempt.
+			if ( self::in_backoff( $cache_key ) ) {
+				return array();
+			}
+
 			$lock_key = 'lock_' . $cache_key;
 			if ( ! self::acquire_lock( $lock_key ) ) {
 				$waited = self::wait_for_cache( $cache_key, $lock_key );
 				$cached = ( false !== $waited ) ? $waited : 'NA';
 			} else {
 				$url      = add_query_arg( array_filter( array( 'pid' => $pid, 'currency' => $currency ) ), $whmcs_url . '/feeds/productpricing.php' );
-				$response = wp_remote_get( $url, self::get_request_args() );
-
-				if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
-					self::release_lock( $lock_key );
+				$cached = self::request_feed( $url, $cache_key );
+				if ( null === $cached ) {
+					self::release_lock( $lock_key ); // Release lock on failure.
 					return array();
 				}
-
-				$cached = self::unwrap_response_body( wp_remote_retrieve_body( $response ) );
 				self::set_cache( $cache_key, $cached, self::get_cache_expiry(), 'pricefeed', array( $pid, $currency ) );
 				self::release_lock( $lock_key );
 			}
@@ -2141,10 +2369,24 @@ class WHMCS_Price_API {
 					$price_text = trim( strstr( $price_text, ' + ', true ) );
 				}
 
+				// "12 Month Price - $8.25/mo": WHMCS is set to show a monthly breakdown.
+				// Keep the part after the label. Below it is replaced by the full price.
+				$breakdown = strrpos( $price_text, ' - ' );
+				if ( false !== $breakdown ) {
+					$price_text = trim( substr( $price_text, $breakdown + 3 ) );
+				}
+
 				// Skip cycles with a zero or empty price.
 				$numeric = preg_replace( '/[^0-9.]/', '', $price_text );
 				if ( empty( $numeric ) || (float) $numeric <= 0 ) {
 					continue;
+				}
+
+				// The breakdown is rounded and per month, so show the same price as [whmcs].
+				// A background refresh only renews the feed itself.
+				if ( false !== $breakdown && ! self::$force_refresh ) {
+					$full_price = whmcs_price_strip_setup_fee( (string) self::get_product_data( $pid, $cycle, 'price', $currency ) );
+					$price_text = 'NA' !== $full_price ? $full_price : $price_text;
 				}
 
 				$cycles[ $cycle ] = $price_text;

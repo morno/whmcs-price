@@ -4,7 +4,7 @@ Tags: whmcs, price, hosting, domain, billing
 Requires at least: 6.4
 Tested up to: 7.2
 Requires PHP: 8.1
-Stable tag: 2.10.1
+Stable tag: 2.10.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -46,6 +46,9 @@ See [Domain Pricing](https://github.com/morno/whmcs-price/wiki/Domain-Pricing) i
 == Changelog ==
 
 For the full changelog, see [CHANGELOG.md](https://github.com/morno/whmcs-price/blob/main/CHANGELOG.md).
+
+= 2.10.2 =
+* 1 security fix, 17 bug fixes, 2 new features, 3 improvements
 
 = 2.10.1 =
 * 1 bug fix, 1 new feature, 2 improvements
@@ -150,3 +153,8 @@ For the full changelog, see [CHANGELOG.md](https://github.com/morno/whmcs-price/
 4. /assets/screenshot-4.jpg
 5. /assets/screenshot-5.jpg
 6. /assets/screenshot-6.jpg
+
+== Upgrade Notice ==
+
+= 2.10.2 =
+Fixes wrong domain prices with type="renew" and "transfer". If your site is behind Cloudflare or another proxy, choose it under Settings > WHMCS Price Settings > Advanced > Visitor IP address after updating.

@@ -183,7 +183,7 @@ function whmcs_price_render_shortcode_generator(): void {
 				var per = document.getElementById('wgp_per').value;
 				if (pid) sc += ' pid="' + pid + '"';
 				if (bc)  sc += ' bc="' + bc + '"';
-				if (show && show !== 'name,price') sc += ' show="' + show + '"';
+				if (show) sc += ' show="' + show + '"';
 				if (per) sc += ' per="' + per + '"';
 			} else {
 				var tld  = document.getElementById('wgp_tld').value.trim().replace(/^\./, '');

@@ -262,7 +262,7 @@ function whmcs_price_ability_get_product_price( $input = null ) {
 	$products = array();
 	foreach ( $ids as $id ) {
 		$name        = $to_null( wp_strip_all_tags( WHMCS_Price_API::get_product_data( $id, $cycle, 'name', $currency ) ) );
-		$description = $to_null( wp_strip_all_tags( WHMCS_Price_API::get_product_data( $id, $cycle, 'description', $currency ) ) );
+		$description = $to_null( whmcs_price_description_text( WHMCS_Price_API::get_product_data( $id, $cycle, 'description', $currency ) ) );
 		$price_raw   = WHMCS_Price_API::get_product_data( $id, $cycle, 'price', $currency );
 		$price       = $to_null( 'NA' === $price_raw ? 'NA' : wp_strip_all_tags( whmcs_price_strip_setup_fee( $price_raw ) ) );
 		$setup_fee   = null === $price ? null : $to_null( WHMCS_Price_API::get_product_setup_fee( $id, $cycle, $currency ) );

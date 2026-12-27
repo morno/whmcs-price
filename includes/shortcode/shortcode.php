@@ -156,6 +156,9 @@ function whmcs_price_shortcode_handler( $atts ) {
             if ( in_array( $attr, array( 'price', 'setupfee' ), true ) ) {
                 return wp_kses( $val, whmcs_price_price_kses() );
             }
+            if ( 'description' === $attr ) {
+                return whmcs_price_description_html( $val );
+            }
             return esc_html( wp_strip_all_tags( $val ) );
         };
 
@@ -170,8 +173,7 @@ function whmcs_price_shortcode_handler( $atts ) {
         }
 
         /**
-         * Helper: safe HTML for a cycle-dependent field (price, setupfee),
-         * one span per cycle when the toggle is on.
+         * Helper: safe HTML for the price, one span per cycle when the toggle is on.
          */
         $cycle_val = function( int $pid, string $attr ) use ( $toggle_cycles, $get_val, $render_val ): string {
             return whmcs_price_cycle_values(
@@ -179,7 +181,7 @@ function whmcs_price_shortcode_handler( $atts ) {
                 $toggle_cycles
             );
         };
-        $is_cycle_field = fn( string $attr ): bool => $toggle_cycles && in_array( $attr, array( 'price', 'setupfee' ), true );
+        $is_cycle_field = fn( string $attr ): bool => $toggle_cycles && 'price' === $attr;
 
         $output = '<div class="' . esc_attr( $wrapper_class ) . '">';
         if ( $toggle_cycles ) {
@@ -195,18 +197,19 @@ function whmcs_price_shortcode_handler( $atts ) {
                 $output  .= '<article class="whmcs-product-card"' . ( $title_id ? ' aria-labelledby="' . esc_attr( $title_id ) . '"' : '' ) . '>';
                 foreach ( $show as $attr ) {
                     $attr_clean = strtolower( trim( $attr ) );
+                    if ( 'setupfee' === $attr_clean ) {
+                        // Left out completely when the product has no setup fee.
+                        $output .= whmcs_price_setup_fee_field( $pid, 'cards', $bc_r, $toggle_cycles, $currency );
+                        continue;
+                    }
                     $val        = $is_cycle_field( $attr_clean ) ? '' : $get_val( $pid, $attr );
                     $output    .= '<div class="whmcs-product-card__' . esc_attr( $attr_clean ) . '">';
-                    if ( $is_cycle_field( $attr_clean ) && 'setupfee' === $attr_clean ) {
-                        $output .= '<span class="whmcs-product-card__setupfee-label">' . esc_html__( 'Setup Fee', 'whmcs-price' ) . ':</span>';
-                        $output .= '<span class="whmcs-product-card__setupfee-value">' . $cycle_val( $pid, $attr_clean ) . '</span>';
-                    } elseif ( $is_cycle_field( $attr_clean ) ) {
+                    if ( $is_cycle_field( $attr_clean ) ) {
                         $output .= '<span class="whmcs-product-card__price-value">' . $cycle_val( $pid, $attr_clean ) . '</span>';
                     } elseif ( 'name' === $attr_clean && 'NA' !== $val ) {
                         $output .= '<' . $heading . ' class="whmcs-product-card__title" id="' . esc_attr( $title_id ) . '">' . esc_html( $val ) . '</' . $heading . '>';
-                    } elseif ( 'setupfee' === $attr_clean ) {
-                        $output .= '<span class="whmcs-product-card__setupfee-label">' . esc_html__( 'Setup Fee', 'whmcs-price' ) . ':</span>';
-                        $output .= '<span class="whmcs-product-card__setupfee-value">' . esc_html( $val ) . '</span>';
+                    } elseif ( 'price' === $attr_clean && 'NA' !== $val ) {
+                        $output .= '<span class="whmcs-product-card__price-value">' . $render_val( $attr_clean, $val ) . '</span>';
                     } else {
                         $output .= $render_val( $attr_clean, $val );
                     }
@@ -225,6 +228,10 @@ function whmcs_price_shortcode_handler( $atts ) {
                     . ( '' !== $group_label && 'NA' !== $group_label ? ' aria-label="' . esc_attr( $group_label ) . '"' : '' ) . '>';
                 foreach ( $show as $attr ) {
                     $attr_clean = strtolower( trim( $attr ) );
+                    if ( 'setupfee' === $attr_clean ) {
+                        $output .= whmcs_price_setup_fee_field( $pid, 'grid', $bc_r, $toggle_cycles, $currency );
+                        continue;
+                    }
                     $label      = $header_labels[ $attr_clean ] ?? ucfirst( $attr );
                     $output    .= '<div class="whmcs-product-grid-item__field">';
                     $output    .= '<span class="whmcs-product-grid-item__label">' . esc_html( $label ) . '</span>';
@@ -265,6 +272,11 @@ function whmcs_price_shortcode_handler( $atts ) {
         }
         $output .= '</div>';
         $output .= whmcs_price_promo_notice( 'product' );
+
+        // Structured data for the prices shown. With the toggle on: the cycle shown first.
+        $schema_bc = $toggle_cycles ? $billing_cycles[ whmcs_price_toggle_default( $toggle_cycles, $atts['bc'] ) ] : $bc_r;
+        whmcs_price_queue_product_schema( $pids, $schema_bc, $show, $currency );
+
         return $output;
     }
 
@@ -301,17 +313,25 @@ function whmcs_price_shortcode_handler( $atts ) {
 
         // Build list of transaction types to display.
         // `show` takes priority; fall back to legacy `type` param; default to register.
+        // `show` is never empty here (its default lists the product columns), so what
+        // decides is whether it names any transaction type, not whether it is set.
         $allowed_types = array( 'register', 'renew', 'transfer' );
-
-        $show_raw   = ! empty( $atts['show'] ) ? $atts['show'] : $atts['type'];
-        $show_types = array_values( array_filter(
-            array_map( 'trim', explode( ',', $show_raw ) ),
+        $parse_types   = fn( $raw ) => array_values( array_filter(
+            array_map( 'trim', explode( ',', (string) $raw ) ),
             fn( $t ) => in_array( $t, $allowed_types, true )
         ) );
+
+        $show_types = $parse_types( $atts['show'] );
+        if ( empty( $show_types ) ) {
+            $show_types = $parse_types( $atts['type'] );
+        }
 
         if ( empty( $show_types ) ) {
             $show_types = array( 'register' );
         }
+
+        // Structured data for the prices shown.
+        whmcs_price_queue_domain_schema( $tld, $show_types, $reg_period, $currency );
 
         // Translatable labels.
         $type_labels = array(
@@ -516,7 +536,7 @@ function whmcs_price_cycles_shortcode_handler( $atts ): string {
  * @since 2.7.3
  */
 add_action( 'wp_enqueue_scripts', function() {
-    if ( ! defined( 'WHMCS_PRICE_DIR' ) || ! defined( 'WHMCS_PRICE_URL' ) ) {
+    if ( ! defined( 'WHMCS_PRICE_DIR' ) || ! defined( 'WHMCS_PRICE_URL' ) || ! whmcs_price_load_default_styles() ) {
         return;
     }
     $ver = defined( 'WHMCS_PRICE_VERSION' ) ? WHMCS_PRICE_VERSION : null;
@@ -552,6 +572,9 @@ function whmcs_price_shortcode_maybe_enqueue(): void {
     }
     $hooked = true;
     add_action( 'wp_footer', function() {
+        if ( ! wp_style_is( 'whmcs-price-product', 'registered' ) ) {
+            return; // Default styles turned off (whmcs_price_load_default_styles).
+        }
         wp_enqueue_style( 'whmcs-price-product' );
         wp_enqueue_style( 'whmcs-price-domain' );
         wp_print_styles( array( 'whmcs-price-product', 'whmcs-price-domain' ) );

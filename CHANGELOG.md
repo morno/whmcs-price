@@ -2,6 +2,97 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.10.2] - 2026-12-27
+
+> **Behind Cloudflare or another proxy?** After updating, go to Settings → WHMCS Price
+> Settings → Advanced → Rate limiting and choose your proxy under **Visitor IP address**.
+> Otherwise all visitors share the same rate limits. Other sites need to do nothing.
+
+### Security
+
+- **Rate limits could be bypassed**: The limits on purge-token attempts and REST
+  requests trusted proxy headers such as `CF-Connecting-IP` from anyone, so a client
+  could send a new made-up address with every request. The address of the connection
+  is now used, unless you choose a proxy header in the new Visitor IP address setting.
+  Filter `whmcs_price_rate_limit_client_id` for other setups.
+
+### Added
+
+- **`whmcs_price_load_default_styles` filter**: Return `false` to turn off the
+  plugin's default stylesheets everywhere (blocks, shortcodes, page builders) and style
+  the price displays entirely with your own CSS. See the Styling page in the wiki.
+- **Structured data for prices**: Blocks, shortcodes and Elementor widgets now add
+  Schema.org data (JSON-LD) in the page footer for the prices they show, so search
+  engines can read them. The functions for this have existed since 2.8.0 but were never
+  used. Products need both Name and Price shown. If an SEO or shop plugin already adds
+  this data, turn it off with
+  `add_filter( 'whmcs_price_enable_schema', '__return_false' );`.
+  See `docs/structured-data.md`.
+
+### Fixed
+
+- **Wrong price for domain renewal and transfer**: `[whmcs tld="se" type="renew"]` and
+  `type="transfer"` showed the registration price. The Shortcode Generator creates
+  exactly these shortcodes.
+- **Shortcode Generator showed the description**: With only Name and Price selected, the
+  generated shortcode also displayed the description. `show` is now always included.
+  Shortcodes already on your pages are not changed: add `show="name,price"` to them to
+  hide the description.
+- **Empty answers and error pages were cached as prices**: An empty answer or a
+  maintenance page sent with status 200 replaced a working price for at least an hour.
+  Such answers are no longer cached and the last known price is kept.
+- **Cached prices disappeared when DNS failed**: The WHMCS hostname was looked up before
+  the cache was read. It is now only looked up right before a request to WHMCS, which
+  also makes cached pages faster.
+- **Slow pages while WHMCS is down**: Every page view retried every price that was not
+  cached. After a failed request, visitors no longer trigger a new one for 60 seconds.
+  Background refreshes still try. Filter `whmcs_price_failure_backoff`.
+- **Domain block showed "NA"**: The list of all TLDs now shows the normal unavailable
+  message or your fallback price when WHMCS is down.
+- **Old block styles after an update**: The block stylesheets were loaded with version
+  2.8.0 and 2.9.0, so browsers could keep using an old copy. They now use the plugin
+  version.
+- **Wrong amount and currency in the Schema.org helpers**: `whmcs_price_schema_product()`
+  and `whmcs_price_schema_domain()` read "1,499 kr" as 1.499 and called every unknown
+  currency USD. Amounts are now read correctly, and nothing is output when the currency
+  is unknown.
+- **"-1", "0" and "Product ID Not Found" shown as prices**: WHMCS sends these when a
+  billing cycle, registration period, TLD or product doesn't exist. The normal
+  unavailable message or your fallback price is now shown instead. A transfer price of 0
+  is still shown, since transfers can be free. If you offer free registration or renewal,
+  return your own text with the `whmcs_price_domain_price` filter.
+- **`[whmcs_cycles]` never showed any prices**: The quotes in WHMCS's answer are escaped,
+  which the plugin didn't handle. Clear the cache after updating to see the prices at once.
+- **Setup fee for the wrong billing cycle**: For the same reason, a product with several
+  billing cycles showed the first cycle's setup fee for all of them.
+- **Backslashes in names and descriptions**: `It\'s` is now shown as `It's`.
+- **Empty "Setup Fee:" line**: Cards and the Pricing Grid no longer show the setup fee
+  label for products or billing cycles without a setup fee.
+- **Card prices in the shortcode**: `[whmcs style="cards"]` now shows the price in the
+  same large style as the block and Elementor.
+- **Line breaks in product descriptions**: Lines were joined together ("75GB100 FTP
+  accounts"), and block cards showed `<br />` as text. Line breaks are now kept.
+- **Uninstall**: The `whmcs_price_last_purge` option is now removed.
+- **Instructions for replacing the purge token**: The Advanced tab said to click Generate,
+  but that button is only shown when no token is saved. The text now gives the right steps.
+
+### Changed
+
+- **Shorter wait for visitors**: Requests to WHMCS during a page view time out after
+  5 seconds instead of 15. Background refreshes and WP-CLI still wait 15 seconds.
+  Filter `whmcs_price_request_timeout`.
+- **Outage alerts**: Alerts are now also sent when the WHMCS hostname can't be resolved,
+  when WHMCS returns a web page instead of prices, and when `[whmcs_cycles]` can't
+  fetch prices.
+- **Supported versions**: Only 2.10.x gets security updates from now on. Versions before
+  2.10 have reached end of life. See `SECURITY.md`.
+
+### Removed
+
+- **Unused files**: `includes/blocks.php` and the `index.css` file in both block folders,
+  which were never loaded, and the bundled Swedish translation from February, which
+  WordPress never loaded either. Translations come from translate.wordpress.org.
+
 ## [2.10.1] - 2026-11-28
 
 ### Added

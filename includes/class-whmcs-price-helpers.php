@@ -268,6 +268,71 @@ function whmcs_price_strip_setup_fee( string $price ): string {
 
 
 /**
+ * Setup fee line of a product card or pricing grid item.
+ *
+ * Empty when the product has no setup fee, so no label is left without a value.
+ * With the billing period switcher on, there is one line per cycle with a fee,
+ * and the stylesheet shows the one for the selected cycle.
+ *
+ * @since  2.10.2
+ * @param  int      $pid           Product ID.
+ * @param  string   $style         'cards' or 'grid'.
+ * @param  string   $bc_internal   WHMCS billing cycle shown without the switcher.
+ * @param  string[] $toggle_cycles Cycle codes in the switcher, empty when it is off.
+ * @param  int      $currency      WHMCS currency ID, 0 for the default.
+ * @return string                  Safe HTML.
+ */
+function whmcs_price_setup_fee_field( int $pid, string $style, string $bc_internal, array $toggle_cycles = array(), int $currency = 0 ): string {
+	$cycles = $toggle_cycles
+		? array_intersect_key( whmcs_price_cycle_codes(), array_flip( $toggle_cycles ) )
+		: array( '' => $bc_internal );
+	$base   = 'grid' === $style ? 'whmcs-product-grid-item__' : 'whmcs-product-card__setupfee-';
+	$field  = 'grid' === $style ? 'whmcs-product-grid-item__field' : 'whmcs-product-card__setupfee';
+	$label  = __( 'Setup Fee', 'whmcs-price' ) . ( 'grid' === $style ? '' : ':' );
+	$html   = '';
+
+	foreach ( $cycles as $code => $cycle ) {
+		$fee = WHMCS_Price_API::get_product_setup_fee( $pid, $cycle, $currency );
+		if ( '' === WHMCS_Price_API::price_amount( $fee ) ) {
+			continue;
+		}
+		$html .= '<div class="' . esc_attr( $field ) . '"' . ( '' !== $code ? ' data-whmcs-cycle="' . esc_attr( $code ) . '"' : '' ) . '>'
+			. '<span class="' . esc_attr( $base . 'label' ) . '">' . esc_html( $label ) . '</span> '
+			. '<span class="' . esc_attr( $base . 'value' ) . '">' . esc_html( $fee ) . '</span>'
+			. '</div>';
+	}
+
+	return $html;
+}
+
+/**
+ * Product description as plain text, with the line breaks WHMCS has as HTML.
+ *
+ * @since  2.10.2
+ * @param  string $description Description from WHMCS, may contain HTML.
+ * @return string              Text with "\n" between lines.
+ */
+function whmcs_price_description_text( string $description ): string {
+	// Line breaks in the source are only white space in HTML.
+	$text = (string) preg_replace( '/[ \t\r\n]+/', ' ', $description );
+	$text = (string) preg_replace( '#<br\s*/?>|</(?:p|div|li|ul|ol|h[1-6]|tr)\s*>#i', "\n", $text );
+	$text = wp_strip_all_tags( $text );
+
+	return trim( (string) preg_replace( '/ *\n[ \n]*/', "\n", $text ) );
+}
+
+/**
+ * Product description as safe HTML, one line per line in WHMCS.
+ *
+ * @since  2.10.2
+ * @param  string $description Description from WHMCS, may contain HTML.
+ * @return string              Escaped text with <br> between lines.
+ */
+function whmcs_price_description_html( string $description ): string {
+	return str_replace( "\n", '<br>', esc_html( whmcs_price_description_text( $description ) ) );
+}
+
+/**
  * Format a price string with an optional per-period breakdown.
  *
  * Takes the raw WHMCS price string, computes the per-period value and
@@ -438,27 +503,84 @@ function whmcs_price_card_heading_tag(): string {
 }
 
 /**
- * Generate Schema.org JSON-LD markup for a WHMCS product price.
+ * Work out the ISO 4217 currency code of a WHMCS price string.
  *
- * Outputs a <script type="application/ld+json"> element with Product and
- * Offer structured data. This can improve search engine visibility and
- * enable rich results (pricing shown directly in Google search results).
+ * Looks for a code first ("99.00 USD"), then for a symbol. "$" and "kr" are
+ * shared by several currencies, so the site language decides: "kr" is NOK on a
+ * Norwegian site and DKK on a Danish one, otherwise SEK. "$" is CAD, AUD or NZD
+ * on sites in those English variants, otherwise USD. Use the
+ * whmcs_price_schema_data filter if that is wrong for your site.
  *
- * Only outputs when the price is available (not 'NA'). Silently returns an
- * empty string if the price cannot be fetched or is unavailable.
- *
- * Can be suppressed via the filter whmcs_price_enable_schema (return false).
- *
- * @since  2.8.0
- * @param  string $name     Product name, already fetched from WHMCS.
- * @param  string $price    Raw price string from WHMCS (e.g. "999 Kr").
- * @param  string $currency ISO 4217 currency code override. If empty,
- *                          the plugin attempts to extract it from the price
- *                          string — falls back to site locale currency.
- * @param  string $url      Canonical URL for the product. Defaults to current URL.
- * @return string           Safe JSON-LD <script> block, or empty string.
+ * @since  2.10.2
+ * @param  string $price Price string, e.g. "$9.99 USD".
+ * @return string        ISO code, or '' when it can't be determined.
  */
-function whmcs_price_schema_product( string $name, string $price, string $currency = '', string $url = '' ): string {
+function whmcs_price_schema_currency( string $price ): string {
+	$price = html_entity_decode( wp_strip_all_tags( $price ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+
+	if ( preg_match( '/(?<![a-z])(SEK|NOK|DKK|ISK|EUR|GBP|USD|CAD|AUD|NZD|SGD|HKD|CHF|PLN|CZK|HUF|RON|INR|BRL|MXN|ZAR|TRY|JPY|AED)(?![a-z])/i', $price, $match ) ) {
+		return strtoupper( $match[1] );
+	}
+
+	// Longer symbols first, so "R$" is not read as "$".
+	$symbols = array(
+		'CA$' => 'CAD',
+		'AU$' => 'AUD',
+		'NZ$' => 'NZD',
+		'US$' => 'USD',
+		'HK$' => 'HKD',
+		'C$'  => 'CAD',
+		'A$'  => 'AUD',
+		'S$'  => 'SGD',
+		'R$'  => 'BRL',
+		'€'   => 'EUR',
+		'£'   => 'GBP',
+		'₹'   => 'INR',
+		'zł'  => 'PLN',
+		'Kč'  => 'CZK',
+	);
+	foreach ( $symbols as $symbol => $code ) {
+		if ( str_contains( $price, $symbol ) ) {
+			return $code;
+		}
+	}
+
+	$locale = get_locale();
+
+	if ( str_contains( $price, '$' ) ) {
+		$dollars = array(
+			'en_CA' => 'CAD',
+			'fr_CA' => 'CAD',
+			'en_AU' => 'AUD',
+			'en_NZ' => 'NZD',
+		);
+		return $dollars[ $locale ] ?? 'USD';
+	}
+
+	if ( preg_match( '/(?<![a-z])kr(?![a-z])/i', $price ) ) {
+		$kronor = array(
+			'nb' => 'NOK',
+			'nn' => 'NOK',
+			'da' => 'DKK',
+			'is' => 'ISK',
+		);
+		return $kronor[ substr( $locale, 0, 2 ) ] ?? 'SEK';
+	}
+
+	return '';
+}
+
+/**
+ * Build the JSON-LD <script> element for one offer.
+ *
+ * @since  2.10.2
+ * @param  string $name     Name of the product or domain service.
+ * @param  string $price    Raw price string from WHMCS.
+ * @param  string $currency ISO 4217 code, or '' to read it from the price.
+ * @param  string $url      Canonical URL, or '' for the current single page.
+ * @return string           Safe JSON-LD <script> element, or empty string.
+ */
+function whmcs_price_schema_markup( string $name, string $price, string $currency, string $url ): string {
 	/**
 	 * Filter: disable Schema.org output globally or conditionally.
 	 *
@@ -469,157 +591,185 @@ function whmcs_price_schema_product( string $name, string $price, string $curren
 		return '';
 	}
 
-	if ( 'NA' === $price || empty( $price ) || empty( $name ) ) {
+	$name     = trim( html_entity_decode( wp_strip_all_tags( $name ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+	$price    = whmcs_price_strip_setup_fee( $price );
+	$amount   = WHMCS_Price_API::price_amount( $price );
+	$currency = strtoupper( '' !== $currency ? $currency : whmcs_price_schema_currency( $price ) );
+
+	// Without a certain amount and currency it is better to say nothing.
+	if ( '' === $name || 'NA' === $name || '' === $amount || '' === $currency ) {
 		return '';
 	}
 
-	// Extract numeric price value from raw WHMCS string (e.g. "999 Kr" → "999").
-	$numeric = preg_replace( '/[^0-9.,]/', '', $price );
-	$numeric = str_replace( ',', '.', $numeric );
-	$numeric = is_numeric( $numeric ) ? $numeric : '';
-
-	if ( '' === $numeric ) {
-		return '';
+	if ( '' === $url && is_singular() ) {
+		$url = (string) get_permalink( get_queried_object_id() );
 	}
-
-	// Attempt to detect currency from price string if not provided.
-	if ( empty( $currency ) ) {
-		$currency_map = array(
-			'kr'  => 'SEK',
-			'sek' => 'SEK',
-			'nok' => 'NOK',
-			'dkk' => 'DKK',
-			'eur' => 'EUR',
-			'€'   => 'EUR',
-			'gbp' => 'GBP',
-			'£'   => 'GBP',
-			'usd' => 'USD',
-			'$'   => 'USD',
-			'chf' => 'CHF',
-		);
-		$price_lower = strtolower( $price );
-		foreach ( $currency_map as $symbol => $iso ) {
-			if ( str_contains( $price_lower, $symbol ) ) {
-				$currency = $iso;
-				break;
-			}
-		}
-	}
-
-	$url = ! empty( $url ) ? esc_url_raw( $url ) : ( is_singular() ? get_permalink() : home_url( add_query_arg( array() ) ) );
-
-	$schema = array(
-		'@context'    => 'https://schema.org/',
-		'@type'       => 'Product',
-		'name'        => wp_strip_all_tags( $name ),
-		'url'         => $url,
-		'offers'      => array(
-			'@type'         => 'Offer',
-			'url'           => $url,
-			'price'         => $numeric,
-			'priceCurrency' => ! empty( $currency ) ? strtoupper( $currency ) : 'USD',
-			'availability'  => 'https://schema.org/InStock',
-		),
-	);
-
-	/**
-	 * Filter the Schema.org data array before it is encoded and output.
-	 *
-	 * @since 2.8.0
-	 * @param array  $schema   The schema.org data array.
-	 * @param string $name     Product name.
-	 * @param string $price    Raw price string.
-	 * @param string $currency Resolved ISO currency code.
-	 */
-	$schema = (array) apply_filters( 'whmcs_price_schema_data', $schema, $name, $price, $currency );
-
-	$json = wp_json_encode( $schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
-	if ( false === $json ) {
-		return '';
-	}
-
-	return '<script type="application/ld+json">' . $json . '</script>' . "\n";
-}
-
-/**
- * Generate Schema.org JSON-LD markup for a WHMCS domain offer.
- *
- * Similar to whmcs_price_schema_product() but typed as a Service with
- * the domain TLD as the name. Useful for TLD-specific landing pages.
- *
- * @since  2.8.0
- * @param  string $tld      Domain extension without dot, e.g. "se".
- * @param  string $price    Raw price string from WHMCS.
- * @param  string $type     Transaction type: register, renew, transfer.
- * @param  string $currency ISO 4217 currency code override.
- * @param  string $url      Canonical URL. Defaults to current URL.
- * @return string           Safe JSON-LD <script> block, or empty string.
- */
-function whmcs_price_schema_domain( string $tld, string $price, string $type = 'register', string $currency = '', string $url = '' ): string {
-	if ( false === apply_filters( 'whmcs_price_enable_schema', true ) ) {
-		return '';
-	}
-
-	if ( 'NA' === $price || empty( $price ) || empty( $tld ) ) {
-		return '';
-	}
-
-	$numeric = preg_replace( '/[^0-9.,]/', '', $price );
-	$numeric = str_replace( ',', '.', $numeric );
-	$numeric = is_numeric( $numeric ) ? $numeric : '';
-
-	if ( '' === $numeric ) {
-		return '';
-	}
-
-	$type_labels = array(
-		'register' => 'Domain Registration',
-		'renew'    => 'Domain Renewal',
-		'transfer' => 'Domain Transfer',
-	);
-	$service_name = sprintf( '.%s %s', strtolower( $tld ), $type_labels[ $type ] ?? 'Domain' );
-
-	// Detect currency from price string if not provided.
-	if ( empty( $currency ) ) {
-		$currency_map = array(
-			'kr' => 'SEK', 'sek' => 'SEK', 'nok' => 'NOK', 'dkk' => 'DKK',
-			'eur' => 'EUR', '€' => 'EUR', 'gbp' => 'GBP', '£' => 'GBP',
-			'usd' => 'USD', '$' => 'USD', 'chf' => 'CHF',
-		);
-		$price_lower = strtolower( $price );
-		foreach ( $currency_map as $symbol => $iso ) {
-			if ( str_contains( $price_lower, $symbol ) ) {
-				$currency = $iso;
-				break;
-			}
-		}
-	}
-
-	$url = ! empty( $url ) ? esc_url_raw( $url ) : ( is_singular() ? get_permalink() : home_url( add_query_arg( array() ) ) );
 
 	$schema = array(
 		'@context' => 'https://schema.org/',
 		'@type'    => 'Product',
-		'name'     => $service_name,
-		'url'      => $url,
+		'name'     => $name,
 		'offers'   => array(
 			'@type'         => 'Offer',
-			'url'           => $url,
-			'price'         => $numeric,
-			'priceCurrency' => ! empty( $currency ) ? strtoupper( $currency ) : 'USD',
+			'price'         => $amount,
+			'priceCurrency' => $currency,
 			'availability'  => 'https://schema.org/InStock',
 		),
 	);
+	if ( '' !== $url ) {
+		$schema['url']           = esc_url_raw( $url );
+		$schema['offers']['url'] = $schema['url'];
+	}
 
-	/** @see whmcs_price_schema_data filter above */
-	$schema = (array) apply_filters( 'whmcs_price_schema_data', $schema, $service_name, $price, $currency );
-
-	$json = wp_json_encode( $schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
-	if ( false === $json ) {
+	/**
+	 * Filter the Schema.org data array before it is encoded and output.
+	 *
+	 * Return an empty array to leave out this offer.
+	 *
+	 * @since 2.8.0
+	 * @param array  $schema   The schema.org data array.
+	 * @param string $name     Product or service name.
+	 * @param string $price    Raw price string.
+	 * @param string $currency Resolved ISO currency code.
+	 */
+	$schema = (array) apply_filters( 'whmcs_price_schema_data', $schema, $name, $price, $currency );
+	if ( empty( $schema ) ) {
 		return '';
 	}
 
-	return '<script type="application/ld+json">' . $json . '</script>' . "\n";
+	// JSON_HEX_TAG keeps "</script>" in a product name from ending the element.
+	$json = wp_json_encode( $schema, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG );
+
+	return false === $json ? '' : '<script type="application/ld+json">' . $json . '</script>' . "\n";
+}
+
+/**
+ * Generate Schema.org JSON-LD markup for a WHMCS product price.
+ *
+ * The blocks, shortcodes and builder widgets do this automatically for the
+ * products they show. Call it yourself only for prices you print in other ways.
+ *
+ * Returns an empty string if the price is unavailable or its currency is
+ * unknown. Can be turned off with the whmcs_price_enable_schema filter.
+ *
+ * @since  2.8.0
+ * @param  string $name     Product name, already fetched from WHMCS.
+ * @param  string $price    Raw price string from WHMCS (e.g. "999 Kr").
+ * @param  string $currency ISO 4217 currency code. Read from the price if empty.
+ * @param  string $url      Canonical URL for the product. Defaults to the current single page.
+ * @return string           Safe JSON-LD <script> element, or empty string.
+ */
+function whmcs_price_schema_product( string $name, string $price, string $currency = '', string $url = '' ): string {
+	return whmcs_price_schema_markup( $name, $price, $currency, $url );
+}
+
+/**
+ * Generate Schema.org JSON-LD markup for a WHMCS domain price.
+ *
+ * Same as whmcs_price_schema_product(), named after the TLD and transaction
+ * type, e.g. ".se domain registration".
+ *
+ * @since  2.8.0
+ * @param  string $tld      Domain extension, e.g. "se".
+ * @param  string $price    Raw price string from WHMCS.
+ * @param  string $type     Transaction type: register, renew, transfer.
+ * @param  string $currency ISO 4217 currency code. Read from the price if empty.
+ * @param  string $url      Canonical URL. Defaults to the current single page.
+ * @return string           Safe JSON-LD <script> element, or empty string.
+ */
+function whmcs_price_schema_domain( string $tld, string $price, string $type = 'register', string $currency = '', string $url = '' ): string {
+	$tld = '.' . strtolower( ltrim( $tld, '.' ) );
+	if ( '.' === $tld ) {
+		return '';
+	}
+
+	$name = match ( $type ) {
+		/* translators: %s: domain extension, e.g. ".com" */
+		'renew'    => sprintf( __( '%s domain renewal', 'whmcs-price' ), $tld ),
+		/* translators: %s: domain extension, e.g. ".com" */
+		'transfer' => sprintf( __( '%s domain transfer', 'whmcs-price' ), $tld ),
+		/* translators: %s: domain extension, e.g. ".com" */
+		default    => sprintf( __( '%s domain registration', 'whmcs-price' ), $tld ),
+	};
+
+	return whmcs_price_schema_markup( $name, $price, $currency, $url );
+}
+
+/**
+ * Queue structured data for the products a block or shortcode shows.
+ *
+ * Only for products whose name and price are both shown: structured data must
+ * match the visible page, and no extra request to WHMCS is made for it.
+ *
+ * @since  2.10.2
+ * @param  int[]    $pids        Product IDs.
+ * @param  string   $bc_internal WHMCS billing cycle shown, e.g. "annually".
+ * @param  string[] $show        Fields shown.
+ * @param  int      $currency    WHMCS currency ID, 0 for the default.
+ * @return void
+ */
+function whmcs_price_queue_product_schema( array $pids, string $bc_internal, array $show, int $currency = 0 ): void {
+	if ( ! in_array( 'name', $show, true ) || ! in_array( 'price', $show, true ) ) {
+		return;
+	}
+	foreach ( $pids as $pid ) {
+		whmcs_price_queue_schema(
+			whmcs_price_schema_product(
+				(string) WHMCS_Price_API::get_product_data( $pid, $bc_internal, 'name', $currency ),
+				(string) WHMCS_Price_API::get_product_data( $pid, $bc_internal, 'price', $currency )
+			)
+		);
+	}
+}
+
+/**
+ * Queue structured data for the domain prices a block or shortcode shows.
+ *
+ * @since  2.10.2
+ * @param  string   $tld        Domain extension.
+ * @param  string[] $types      Transaction types shown.
+ * @param  string   $reg_period Registration period in years.
+ * @param  int      $currency   WHMCS currency ID, 0 for the default.
+ * @return void
+ */
+function whmcs_price_queue_domain_schema( string $tld, array $types, string $reg_period, int $currency = 0 ): void {
+	foreach ( $types as $type ) {
+		whmcs_price_queue_schema(
+			whmcs_price_schema_domain(
+				$tld,
+				(string) WHMCS_Price_API::get_domain_price( $tld, $type, $reg_period, $currency ),
+				$type
+			)
+		);
+	}
+}
+
+/**
+ * Print structured data in the footer, once per page for identical offers.
+ *
+ * The footer is used instead of the block or shortcode output so that themes
+ * which filter that output can't turn the JSON into visible text, and so that
+ * nothing is added in the editor, feeds or REST responses.
+ *
+ * @since  2.10.2
+ * @param  string $markup JSON-LD <script> element from the functions above.
+ * @return void
+ */
+function whmcs_price_queue_schema( string $markup ): void {
+	static $queue = array();
+
+	if ( '' === $markup || isset( $queue[ $markup ] ) ) {
+		return;
+	}
+	$queue[ $markup ] = true;
+
+	add_action(
+		'wp_footer',
+		static function () use ( $markup ): void {
+			echo $markup; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON encoded with JSON_HEX_TAG.
+		},
+		20
+	);
 }
 
 /**
@@ -678,4 +828,27 @@ function whmcs_price_promo_notice( string $context = 'product' ): string {
 		'em'   => array(),
 		'code' => array(),
 	) );
+}
+
+/**
+ * Whether the plugin's default stylesheets are loaded.
+ *
+ * Return false to style the price displays entirely with your own CSS. This
+ * covers blocks, shortcodes and page builder widgets, on the site and in the
+ * editors. The visually hidden screen-reader text and the billing period
+ * switcher's hide rules live in the default stylesheet too, so copy those
+ * rules when you turn it off (see the Styling page in the wiki).
+ *
+ * @since  2.10.2
+ * @return bool
+ */
+function whmcs_price_load_default_styles(): bool {
+	/**
+	 * Filter whether the default stylesheets are loaded.
+	 *
+	 * @since 2.10.2
+	 *
+	 * @param bool $load Default true.
+	 */
+	return (bool) apply_filters( 'whmcs_price_load_default_styles', true );
 }

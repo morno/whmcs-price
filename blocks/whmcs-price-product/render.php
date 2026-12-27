@@ -96,14 +96,11 @@ if ( ! empty( $attributes['cycleToggle'] ) && 'table' !== $whmcs_display_style &
 }
 
 /**
- * Safe HTML for the cycle-dependent fields (price, setupfee) of one product.
+ * Safe HTML for the price of one product.
  * With the toggle on, one span per offered cycle; otherwise the configured cycle.
  */
-$whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cycles, $whmcs_bc_mapped, $whmcs_per_period, $whmcs_currency ): string {
-	$render = function ( string $bc ) use ( $pid, $field, $whmcs_per_period, $whmcs_currency ): string {
-		if ( 'setupfee' === $field ) {
-			return esc_html( WHMCS_Price_API::get_product_setup_fee( $pid, $bc, $whmcs_currency ) );
-		}
+$whmcs_cycle_price = function ( int $pid ) use ( $whmcs_toggle_cycles, $whmcs_bc_mapped, $whmcs_per_period, $whmcs_currency ): string {
+	$render = function ( string $bc ) use ( $pid, $whmcs_per_period, $whmcs_currency ): string {
 		$value = WHMCS_Price_API::get_product_data( $pid, $bc, 'price', $whmcs_currency );
 		if ( 'NA' === $value ) {
 			return whmcs_price_unavailable_html();
@@ -119,6 +116,12 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 		? whmcs_price_cycle_values( $render, $whmcs_toggle_cycles )
 		: $render( $whmcs_bc_mapped );
 };
+
+// Structured data for the prices shown. With the toggle on: the cycle shown first.
+$whmcs_schema_bc = $whmcs_toggle_cycles
+	? $whmcs_billing_cycles[ whmcs_price_toggle_default( $whmcs_toggle_cycles, $whmcs_billing_cycle ) ]
+	: $whmcs_bc_mapped;
+whmcs_price_queue_product_schema( $whmcs_pids, $whmcs_schema_bc, $whmcs_show, $whmcs_currency );
 
 ?>
 <div <?php echo wp_kses_data( get_block_wrapper_attributes( array( 'class' => $whmcs_wrapper_class ) ) ); ?>>
@@ -156,7 +159,7 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 							} elseif ( 'price' === $whmcs_attr_clean ) {
 								echo wp_kses( $whmcs_value, whmcs_price_price_kses() );
 							} else {
-								echo esc_html( wp_strip_all_tags( $whmcs_value ) );
+								echo 'description' === $whmcs_attr_clean ? whmcs_price_description_html( $whmcs_value ) : esc_html( wp_strip_all_tags( $whmcs_value ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the helper.
 							} ?></<?php echo 'name' === $whmcs_attr_clean ? 'th' : 'td'; ?>>
 						<?php endforeach; ?>
 					</tr>
@@ -191,6 +194,11 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 				<article class="whmcs-product-card"<?php echo $whmcs_title_id ? ' aria-labelledby="' . esc_attr( $whmcs_title_id ) . '"' : ''; ?>>
 					<?php foreach ( $whmcs_show_cards as $whmcs_attr ) : ?>
 						<?php
+						if ( 'setupfee' === $whmcs_attr ) {
+							// Left out completely when the product has no setup fee.
+							echo whmcs_price_setup_fee_field( intval( $whmcs_single_pid ), 'cards', $whmcs_bc_mapped, $whmcs_toggle_cycles, $whmcs_currency ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the helper.
+							continue;
+						}
 						$whmcs_value      = WHMCS_Price_API::get_product_data( intval( $whmcs_single_pid ), $whmcs_bc_mapped, sanitize_text_field( $whmcs_attr ) , $whmcs_currency );
 						$whmcs_attr_clean = strtolower( trim( $whmcs_attr ) );
 						if ( 'price' === $whmcs_attr_clean ) {
@@ -201,11 +209,8 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 						}
 						?>
 						<div class="whmcs-product-card__<?php echo esc_attr( $whmcs_attr_clean ); ?>">
-							<?php if ( 'setupfee' === $whmcs_attr_clean ) : ?>
-								<span class="whmcs-product-card__setupfee-label"><?php echo esc_html__( 'Setup Fee', 'whmcs-price' ); ?>:</span>
-								<span class="whmcs-product-card__setupfee-value"><?php echo $whmcs_cycle_field( intval( $whmcs_single_pid ), 'setupfee' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the closure. ?></span>
-							<?php elseif ( 'price' === $whmcs_attr_clean && $whmcs_toggle_cycles ) : ?>
-								<span class="whmcs-product-card__price-value"><?php echo $whmcs_cycle_field( intval( $whmcs_single_pid ), 'price' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the closure. ?></span>
+							<?php if ( 'price' === $whmcs_attr_clean && $whmcs_toggle_cycles ) : ?>
+								<span class="whmcs-product-card__price-value"><?php echo $whmcs_cycle_price( intval( $whmcs_single_pid ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the closure. ?></span>
 							<?php elseif ( 'NA' === $whmcs_value ) : ?>
 								<?php echo whmcs_price_unavailable_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
 							<?php elseif ( 'price' === $whmcs_attr_clean ) : ?>
@@ -213,7 +218,7 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 							<?php elseif ( 'name' === $whmcs_attr_clean ) : ?>
 								<<?php echo esc_attr( $whmcs_heading ); ?> class="whmcs-product-card__title" id="<?php echo esc_attr( $whmcs_title_id ); ?>"><?php echo esc_html( $whmcs_value ); ?></<?php echo esc_attr( $whmcs_heading ); ?>>
 							<?php else : ?>
-								<p class="whmcs-product-card__description"><?php echo esc_html( $whmcs_value ); ?></p>
+								<p class="whmcs-product-card__description"><?php echo whmcs_price_description_html( $whmcs_value ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the helper. ?></p>
 							<?php endif; ?>
 						</div>
 					<?php endforeach; ?>
@@ -240,6 +245,11 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 				<div class="whmcs-product-grid-item" role="group"<?php echo ( '' !== $whmcs_group_label && 'NA' !== $whmcs_group_label ) ? ' aria-label="' . esc_attr( $whmcs_group_label ) . '"' : ''; ?>>
 					<?php foreach ( $whmcs_show as $whmcs_attr ) : ?>
 						<?php
+						if ( 'setupfee' === $whmcs_attr ) {
+							// Left out completely when the product has no setup fee.
+							echo whmcs_price_setup_fee_field( intval( $whmcs_single_pid ), 'grid', $whmcs_bc_mapped, $whmcs_toggle_cycles, $whmcs_currency ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the helper.
+							continue;
+						}
 						$whmcs_value      = WHMCS_Price_API::get_product_data( intval( $whmcs_single_pid ), $whmcs_bc_mapped, sanitize_text_field( $whmcs_attr ) , $whmcs_currency );
 						$whmcs_attr_clean = strtolower( trim( $whmcs_attr ) );
 						$whmcs_label      = $whmcs_header_labels[ $whmcs_attr_clean ] ?? ucfirst( $whmcs_attr );
@@ -252,14 +262,14 @@ $whmcs_cycle_field = function ( int $pid, string $field ) use ( $whmcs_toggle_cy
 						?>
 						<div class="whmcs-product-grid-item__field">
 							<span class="whmcs-product-grid-item__label"><?php echo esc_html( $whmcs_label ); ?></span>
-							<span class="whmcs-product-grid-item__value"><?php if ( 'setupfee' === $whmcs_attr_clean || ( 'price' === $whmcs_attr_clean && $whmcs_toggle_cycles ) ) {
-								echo $whmcs_cycle_field( intval( $whmcs_single_pid ), $whmcs_attr_clean ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the closure.
+							<span class="whmcs-product-grid-item__value"><?php if ( 'price' === $whmcs_attr_clean && $whmcs_toggle_cycles ) {
+								echo $whmcs_cycle_price( intval( $whmcs_single_pid ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the closure.
 							} elseif ( 'NA' === $whmcs_value ) {
 								echo whmcs_price_unavailable_html(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
 							} elseif ( 'price' === $whmcs_attr_clean ) {
 								echo wp_kses( $whmcs_value, whmcs_price_price_kses() );
 							} else {
-								echo esc_html( wp_strip_all_tags( $whmcs_value ) );
+								echo 'description' === $whmcs_attr_clean ? whmcs_price_description_html( $whmcs_value ) : esc_html( wp_strip_all_tags( $whmcs_value ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped in the helper.
 							} ?></span>
 						</div>
 					<?php endforeach; ?>

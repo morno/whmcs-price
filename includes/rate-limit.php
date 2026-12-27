@@ -27,6 +27,7 @@ function whmcs_price_security_defaults(): array {
 		'rest_rate_limit'        => 60,
 		'rest_rate_window'       => 60,
 		'rest_rate_miss_only'    => '0',
+		'client_ip_header'       => '',
 	);
 }
 
@@ -51,28 +52,59 @@ function whmcs_price_get_security_settings(): array {
 }
 
 /**
- * Client identifier for per-IP rate buckets (respects common proxy headers).
+ * Proxy headers an admin can choose to trust: setting value => $_SERVER key.
+ *
+ * @since  2.10.2
+ * @return array<string, string>
+ */
+function whmcs_price_client_ip_headers(): array {
+	return array(
+		'cf-connecting-ip' => 'HTTP_CF_CONNECTING_IP',
+		'x-real-ip'        => 'HTTP_X_REAL_IP',
+		'x-forwarded-for'  => 'HTTP_X_FORWARDED_FOR',
+	);
+}
+
+/**
+ * Client identifier for per-IP rate buckets.
+ *
+ * Uses the address of the connection itself. A proxy header is only used when
+ * the admin has chosen one under Settings → Advanced → Rate limiting, because
+ * on a site without that proxy anyone can send the header with any value.
  *
  * @since 2.9.0
+ * @since 2.10.2 Proxy headers are no longer trusted by default.
  * @return string
  */
 function whmcs_price_rate_limit_client_id(): string {
-	$headers = array( 'HTTP_CF_CONNECTING_IP', 'HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR', 'REMOTE_ADDR' );
+	$headers = whmcs_price_client_ip_headers();
+	$chosen  = (string) ( whmcs_price_get_security_settings()['client_ip_header'] ?? '' );
+	$sources = isset( $headers[ $chosen ] ) ? array( $headers[ $chosen ], 'REMOTE_ADDR' ) : array( 'REMOTE_ADDR' );
+	$client  = 'unknown';
 
-	foreach ( $headers as $header ) {
-		if ( empty( $_SERVER[ $header ] ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotValidated
+	foreach ( $sources as $source ) {
+		if ( empty( $_SERVER[ $source ] ) ) {
 			continue;
 		}
-		$raw = sanitize_text_field( wp_unslash( $_SERVER[ $header ] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotValidated
-		if ( str_contains( $raw, ',' ) ) {
-			$raw = trim( explode( ',', $raw )[0] );
-		}
-		if ( filter_var( $raw, FILTER_VALIDATE_IP ) ) {
-			return $raw;
+		$raw = sanitize_text_field( wp_unslash( $_SERVER[ $source ] ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotValidated -- checked with empty() above.
+		// Each proxy appends the address it saw, so only the last one in
+		// X-Forwarded-For comes from the proxy in front of this site.
+		$parts = explode( ',', $raw );
+		$ip    = trim( end( $parts ) );
+		if ( filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+			$client = $ip;
+			break;
 		}
 	}
 
-	return 'unknown';
+	/**
+	 * Filter the client identifier used for rate limiting, e.g. for sites
+	 * behind several proxies.
+	 *
+	 * @since 2.10.2
+	 * @param string $client IP address, or 'unknown'.
+	 */
+	return (string) apply_filters( 'whmcs_price_rate_limit_client_id', $client );
 }
 
 /**

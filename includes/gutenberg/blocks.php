@@ -204,3 +204,21 @@ add_action( 'enqueue_block_editor_assets', function() {
 
 	wp_add_inline_script( 'whmcs-price-whmcs-price-product-editor-script', $js );
 } );
+
+/**
+ * Remove the blocks' stylesheets when the default styles are turned off.
+ *
+ * Runs after the blocks are registered (init, priority 10). Page builder
+ * widgets render through the blocks and use the same handles.
+ *
+ * @since 2.10.2
+ */
+function whmcs_price_maybe_remove_default_styles(): void {
+	if ( whmcs_price_load_default_styles() ) {
+		return;
+	}
+	foreach ( array( 'whmcs-price-product-style', 'whmcs-price-product-editor-style', 'whmcs-price-domain-style', 'whmcs-price-domain-editor-style' ) as $whmcs_handle ) {
+		wp_deregister_style( $whmcs_handle );
+	}
+}
+add_action( 'init', 'whmcs_price_maybe_remove_default_styles', 20 );
