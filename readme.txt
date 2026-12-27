@@ -48,7 +48,7 @@ See [Domain Pricing](https://github.com/morno/whmcs-price/wiki/Domain-Pricing) i
 For the full changelog, see [CHANGELOG.md](https://github.com/morno/whmcs-price/blob/main/CHANGELOG.md).
 
 = 2.10.2 =
-* 1 security fix, 17 bug fixes, 2 new features, 3 improvements
+* 1 security fix, 17 bug fixes, 2 new features, 3 improvements, 1 removal
 
 = 2.10.1 =
 * 1 bug fix, 1 new feature, 2 improvements
